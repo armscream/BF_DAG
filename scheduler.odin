@@ -138,7 +138,7 @@ scheduler_ready_dec :: proc(runtime: ^Scheduler_Runtime) {
 		old := sync.atomic_load(&runtime.ready_tasks)
 		if old <= 0 do return
 
-		prev := sync.atomic_compare_exchange_weak(&runtime.ready_tasks, old, old - 1)
+		prev := sync.atomic_compare_exchange_strong(&runtime.ready_tasks, old, old - 1)
 		if prev == old do return
 	}
 }
@@ -147,14 +147,14 @@ scheduler_ready_dec :: proc(runtime: ^Scheduler_Runtime) {
 scheduler_submit_node :: proc(runtime: ^Scheduler_Runtime, node_index: int, worker_id: int) {
 	if node_index < 0 || node_index >= len(runtime.node_runtime) do return
 	rt := &runtime.node_runtime[node_index]
-	if sync.atomic_compare_exchange_weak(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do return
+	if sync.atomic_compare_exchange_strong(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do return
 
 	wid := worker_id // local copy
 	if wid < 0 || wid >= runtime.worker_count do wid = 0
+	sync.atomic_add(&runtime.ready_tasks, 1)
 	if !deque_push(&runtime.deques[wid], node_index) {
 		panic("BF_DAG: ready deque capacity exhausted")
 	}
-	sync.atomic_add(&runtime.ready_tasks, 1)
 }
 
 //* Steal Interface (used by workers)
@@ -187,28 +187,40 @@ wake_dependents :: proc(node_index: int, runtime: ^Scheduler_Runtime, producer_w
 		previous := sync.atomic_sub(&rt.remaining, 1)
 		if previous != 1 do continue
 		// This predecessor was the final dependency.
-		if sync.atomic_compare_exchange_weak(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do continue
+		if sync.atomic_compare_exchange_strong(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do continue
 		//* IMPORTANT:
 		// The worker that just completed this node owns it's deque, so pushing here is safe and
 		// extremely cheap.
 		target := producer_worker
 		if target < 0 || target >= runtime.worker_count do target = 0
+		// Count before enqueueing: a worker that steals and executes the node
+		// immediately calls scheduler_ready_dec, which must not run before the
+		// matching increment or the counter stays permanently inflated.
+		sync.atomic_add(&runtime.ready_tasks, 1)
 		if !deque_push(&runtime.deques[target], dependent) {
 			panic("BF_DAG: ready deque capacity exhausted while waking dependent")
 		}
-		sync.atomic_add(&runtime.ready_tasks, 1)
 	}
 }
 
 execute_node :: proc(node_index: int, runtime: ^Scheduler_Runtime, worker_id: int) -> bool {
-	dag := runtime.active_dag
 	rt := &runtime.node_runtime[node_index]
 	// Ready -> Running.
-	if sync.atomic_compare_exchange_weak(&rt.state, NODE_READY, NODE_RUNNING) != NODE_READY do return false
+	if sync.atomic_compare_exchange_strong(&rt.state, NODE_READY, NODE_RUNNING) != NODE_READY do return false
 	scheduler_ready_dec(runtime)
+	run_claimed_node(node_index, runtime, worker_id)
+	return true
+}
+
+// run_claimed_node executes a node whose state the caller already moved to
+// NODE_RUNNING. Split out of execute_node so the dispatch fallback
+// (scheduler_claim_ready) can claim a node straight from its state without
+// double-claiming through the deque.
+run_claimed_node :: proc(node_index: int, runtime: ^Scheduler_Runtime, worker_id: int) {
+	dag := runtime.active_dag
+	rt := &runtime.node_runtime[node_index]
 	sync.atomic_add(&runtime.inflight_exec, 1)
 	task := &dag.task_ids[node_index]
-	when SCHED_TRACE_VERBOSE {fmt.printf("SCHED executing node %d (%s)\n", node_index, task.name)}
 	if task.fn != nil {
 		system_ctx := Core.Scheduler_System_Context{
 			frame = runtime.active_frame,
@@ -221,7 +233,26 @@ execute_node :: proc(node_index: int, runtime: ^Scheduler_Runtime, worker_id: in
 	sync.atomic_store(&rt.state, NODE_COMPLETE)
 	sync.atomic_sub(&runtime.inflight_exec, 1)
 	node_complete(node_index, runtime)
-	return true
+}
+
+// scheduler_claim_ready is the dispatch fallback for a node that is READY and
+// counted in ready_tasks but is no longer present in any worker deque (a lost
+// enqueue). Readiness lives on the node state, so the scheduler can always
+// recover by claiming that state directly instead of stalling the frame. The
+// caller must run the returned node with run_claimed_node. Returns -1 when no
+// node is claimable.
+scheduler_claim_ready :: proc(runtime: ^Scheduler_Runtime) -> int {
+	dag := runtime.active_dag
+	if dag == nil do return -1
+	for i in 0 ..< len(dag.task_ids) {
+		rt := &runtime.node_runtime[i]
+		if sync.atomic_load(&rt.state) != NODE_READY do continue
+		if sync.atomic_compare_exchange_strong(&rt.state, NODE_READY, NODE_RUNNING) == NODE_READY {
+			scheduler_ready_dec(runtime)
+			return i
+		}
+	}
+	return -1
 }
 
 node_complete :: proc(node_index: int, runtime: ^Scheduler_Runtime) {

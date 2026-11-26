@@ -60,7 +60,7 @@ scheduler_external_signal :: proc(
 		rt := &runtime.node_runtime[node_index]
 		previous := sync.atomic_sub(&rt.remaining, 1)
 		if previous != 1 do continue
-		if sync.atomic_compare_exchange_weak(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do continue
+		if sync.atomic_compare_exchange_strong(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do continue
 		// We cannot safely push onto a worker-owned
 		// Chase-Lev deque from this arbitrary thread.
 		//
@@ -198,7 +198,7 @@ scheduler_external_cancel :: proc(runtime: ^Scheduler_Runtime, handle: External_
 		rt := &runtime.node_runtime[node_index]
 		previous := sync.atomic_sub(&rt.remaining, 1)
 		if previous != 1 do continue
-		if sync.atomic_compare_exchange_weak(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do continue
+		if sync.atomic_compare_exchange_strong(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do continue
 		external_enqueue_ready(runtime, node_index)
 	}
 	delete(waiters)
@@ -226,10 +226,10 @@ scheduler_drain_external_ready :: proc(runtime: ^Scheduler_Runtime, worker_id: i
 		if node_index < 0 || node_index >= len(runtime.node_runtime) do continue
 		rt := &runtime.node_runtime[node_index]
 		if sync.atomic_load(&rt.state) != NODE_READY do continue
+		sync.atomic_add(&runtime.ready_tasks, 1)
 		if !deque_push(&runtime.deques[worker_id], node_index) {
 			panic("BF_DAG: failed to inject external-ready node")
 		}
-		sync.atomic_add(&runtime.ready_tasks, 1)
 	}
 }
 scheduler_arm_external_waiters :: proc(runtime: ^Scheduler_Runtime){

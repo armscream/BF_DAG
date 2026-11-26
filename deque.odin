@@ -87,7 +87,7 @@ deque_pop :: proc(d: ^Work_Deque) -> (int, bool) {
 	if t < b do return node, true // More than one element: uncontested pop.
 
 	// Last element: race with steal. CAS top from t to t+1.
-	prev := sync.atomic_compare_exchange_weak(&d.top, t, deque_wrap(t + 1))
+	prev := sync.atomic_compare_exchange_strong(&d.top, t, deque_wrap(t + 1))
 
 	// Whether we won or lost, the queue is now empty. Restore bottom
 	// so bottom >= top invariant holds.
@@ -110,7 +110,7 @@ deque_steal :: proc(d: ^Work_Deque) -> (int, bool) {
 
 	node := d.buffer[deque_index(t)]
 
-	prev := sync.atomic_compare_exchange_weak(&d.top, t, deque_wrap(t + 1))
+	prev := sync.atomic_compare_exchange_strong(&d.top, t, deque_wrap(t + 1))
 	if prev != t do return -1, false
 
 	return node, true

@@ -266,7 +266,7 @@ scheduler_begin_frame :: proc(runtime: ^Scheduler_Runtime, frame: ^Core.Schedule
 		rt := &runtime.node_runtime[i]
 		if sync.atomic_load(&runtime.node_runtime[i].remaining) != 0 do continue
 
-		if sync.atomic_compare_exchange_weak(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do continue
+		if sync.atomic_compare_exchange_strong(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do continue
 		if !deque_push(&runtime.deques[0], i) {panic("BF_DAG: failed to enqueue root node")}
 		ready_count += 1
 	}
@@ -354,6 +354,16 @@ scheduler_wait_frame :: proc(runtime: ^Scheduler_Runtime) {
 		   sync.atomic_load(&runtime.remaining_tasks) == 0 {
 			break
 		}
+		// A node can be READY and counted but absent from every deque (lost
+		// enqueue under contention). The node state is authoritative, so the
+		// idle main thread claims and runs it here rather than waiting on a
+		// deque entry that no worker will ever pop.
+		if spins >= 64 && sync.atomic_load(&runtime.inflight_exec) == 0 {
+			if idx := scheduler_claim_ready(runtime); idx >= 0 {
+				run_claimed_node(idx, runtime, 0)
+				continue
+			}
+		}
 
 		spins += 1
 		switch {
@@ -366,15 +376,7 @@ scheduler_wait_frame :: proc(runtime: ^Scheduler_Runtime) {
 			sync.atomic_thread_fence(.Acquire)
 			thread.yield()
 		case:
-			// Slow path: park on the cond var. Workers still wake
-			// the cond var in node_complete; this is purely an
-			// energy-friendly fallback for the rare idle frame.
-			sync.mutex_lock(&runtime.frame_mutex)
-			if sync.atomic_load(&runtime.frame_gen) == gen_start {
-				sync.cond_wait(&runtime.frame_cond, &runtime.frame_mutex)
-			}
-			sync.mutex_unlock(&runtime.frame_mutex)
-			break
+			thread.yield()
 		}
 	}
 

@@ -108,6 +108,22 @@ worker_execute_loop :: proc(worker: ^Worker_Context, main_thread: bool) {
 				// Removed stall spin here.
 				return
 			}
+			if ready_now > 0 {
+				// A node can be READY and counted while its deque entry
+				// was lost (concurrent enqueue/steal/reset). Claiming
+				// straight from the node state keeps the frame moving
+				// instead of spinning forever and blocking the main loop.
+				if idx := scheduler_claim_ready(runtime); idx >= 0 {
+					run_claimed_node(idx, runtime, worker.id)
+					continue
+				}
+				// Nothing claimable: the counter is stale. Recompute it from
+				// the deques so it cannot keep the main worker spinning.
+				if scheduler_reconcile_ready(runtime) <= 0 &&
+				   sync.atomic_load(&runtime.inflight_exec) == 0 {
+					return
+				}
+			}
 		}
 		thread.yield()
 	}
