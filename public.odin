@@ -1,20 +1,10 @@
 // Engine/src/Modules/BF_DAG/public.odin
 //
-// Public-facing scheduler API. The engine drives a frame through these
-// procs in this order:
-//
-//   scheduler_runtime_init     — allocate workers / deques / threads
-//   scheduler_compile_frame    — build the DAG from a System_Registry
-//   scheduler_start_workers    — spawn the worker thread pool
-//   scheduler_begin_frame      — reset per-frame state and enqueue roots
-//   scheduler_run_main_worker  — drain the DAG on the calling thread
-//   scheduler_wait_frame       — block until all workers finish
-//   ... repeat begin/run/wait per frame ...
-//   scheduler_destroy          — tear down workers and the DAG
-//
-// Ported from DagScheduler/Public.odin (Ymir engine). The lifecycle
-// sequence is unchanged; only the registry type and the engine-side
-// ownership story are different.
+// Per-frame driver API. The engine calls, in order:
+//   scheduler_runtime_init -> scheduler_compile_frame -> scheduler_start_workers
+//   then per frame: scheduler_begin_frame -> scheduler_run_main_worker
+//                   -> scheduler_wait_frame
+//   and scheduler_destroy on teardown.
 package BF_DAG
 
 import "../../Core"
@@ -24,8 +14,8 @@ import "core:fmt"
 import "core:mem"
 import "core:sync"
 import "core:thread"
+import "core:time"
 
-// compile DAG from system registry
 scheduler_compile_frame :: proc(runtime: ^Scheduler_Runtime, registry: ^System_Registry) {
 	if len(runtime.node_runtime) > 0 {
 		delete(runtime.node_runtime)
@@ -35,7 +25,7 @@ scheduler_compile_frame :: proc(runtime: ^Scheduler_Runtime, registry: ^System_R
 		dag_clear(&runtime.compiled_dag, runtime.allocator)
 	}
 
-	runtime.compiled_dag = compile_frame_dag(registry, runtime.worker_count, runtime.allocator)
+	runtime.compiled_dag = compile_frame_dag(registry, runtime.allocator)
 	runtime.active_dag = &runtime.compiled_dag
 	runtime.node_runtime = make(
 		[dynamic]Node_Runtime,
@@ -93,16 +83,13 @@ scheduler_runtime_init :: proc(
 	runtime.frame_gen = 0
 	runtime.pre_frame_hooks = make([dynamic]Pre_Frame_Hook, allocator)
 
-	// IMPORTANT: ensure clean state before threads start
+	// Threads are not started here, so nothing touches the runtime while it is
+	// being wired up below.
 	runtime.active_dag = nil
 
-	// --------------------------------------------------------
-	// Allocate worker + deque buffers (fully initialized first)
-	// --------------------------------------------------------
 	for i in 0 ..< runtime.worker_count {
 		runtime.deques[i].buffer = make([]int, DEQUE_CAPACITY, allocator)
-		sync.atomic_store(&runtime.deques[i].top, 0)
-		sync.atomic_store(&runtime.deques[i].bottom, 0)
+		deque_reset(&runtime.deques[i])
 
 		runtime.workers[i] = Worker_Context {
 			id          = i,
@@ -111,11 +98,6 @@ scheduler_runtime_init :: proc(
 			allocator   = allocator,
 		}
 	}
-
-	// --------------------------------------------------------
-	// DO NOT START THREADS YET
-	// --------------------------------------------------------
-	// (important: prevents race with active_dag setup)
 }
 
 scheduler_rebind_worker_contexts :: proc(
@@ -177,11 +159,7 @@ scheduler_destroy :: proc(runtime: ^Scheduler_Runtime) {
 					thread.terminate(runtime.threads[i], 0)
 				}
 				thread.join(runtime.threads[i])
-				// Frees the ^Thread itself (allocated via
-				// context.allocator at create time). Skipping
-				// this is the source of the N x 272-byte
-				// thread_windows.odin leaks at shutdown.
-				thread.destroy(runtime.threads[i])
+				thread.destroy(runtime.threads[i]) // frees the ^Thread itself
 				runtime.threads[i] = nil
 			}
 		}
@@ -192,9 +170,7 @@ scheduler_destroy :: proc(runtime: ^Scheduler_Runtime) {
 
 	for i in 0 ..< len(runtime.deques) {delete(runtime.deques[i].buffer, alloc)}
 
-	// node_runtime was created with runtime.allocator; its dynamic
-	// array header carries that allocator, so plain `delete` is
-	// correct.
+	// node_runtime's dynamic-array header carries runtime.allocator.
 	delete(runtime.node_runtime)
 	queue.destroy(&runtime.external_ready)
 	hm.dynamic_destroy(&runtime.external_nodes)
@@ -208,17 +184,26 @@ scheduler_destroy :: proc(runtime: ^Scheduler_Runtime) {
 	runtime.active_dag = nil
 }
 
-//* Frame Begin
 scheduler_begin_frame :: proc(runtime: ^Scheduler_Runtime, frame: ^Core.Scheduler_Frame) {
 	dag := runtime.active_dag
 	if dag == nil do return
 
 	sync.mutex_lock(&runtime.external_mutex)
 
-	frame_budget_begin(runtime, 16.6)
+	// Budget for the over-budget warning; 0 keeps the 60 Hz default.
+	budget_ms := f32(16.6)
+	if frame != nil && frame.target_frame_ms > 0 {
+		budget_ms = frame.target_frame_ms
+	}
+	frame_budget_begin(runtime, budget_ms)
 	runtime.active_frame = frame
 
-	//* RESET all per-frame node state BEFORE submitting roots.
+	// Reset deques and counters FIRST, before anything can become runnable:
+	// workers are parked on frame_active == 0, and the old order (reset after
+	// arming waiters/hooks) silently dropped nodes submitted in that window.
+	for i in 0 ..< len(runtime.deques) {deque_reset(&runtime.deques[i])}
+	sync.atomic_store(&runtime.ready_tasks, 0)
+
 	for i in 0 ..< len(dag.task_ids) {
 		rt := &runtime.node_runtime[i]
 		sync.atomic_store(&rt.remaining, dag.dependencies_count[i])
@@ -229,17 +214,10 @@ scheduler_begin_frame :: proc(runtime: ^Scheduler_Runtime, frame: ^Core.Schedule
 
 	sync.mutex_unlock(&runtime.external_mutex)
 
-	//* PRE-FRAME HOOKS
-	// Modules (BF_GPU, BF_Net, ...) attach per-frame external waits
-	// here. Hooks acquire external_mutex themselves through
-	// scheduler_external_wait, so the mutex MUST be released before
-	// this point. Workers on threads 1..N are still parked on
-	// frame_active==0 and worker 0 is not driven until `run`, so the
-	// hooks run single-threaded with respect to DAG mutation.
+	// Hooks acquire external_mutex themselves, so it MUST be released here.
+	// Threads 1..N are still parked and worker 0 is not driven until `run`.
 	scheduler_invoke_pre_frame_hooks(runtime)
 
-	// RESET worker deques
-	for i in 0 ..< len(runtime.deques) {deque_reset(&runtime.deques[i])}
 	sync.atomic_store(&runtime.remaining_tasks, i32(len(dag.task_ids)))
 	sync.atomic_store(&runtime.inflight_exec, 0)
 	when SCHED_TRACE_SUMMARY {
@@ -249,28 +227,25 @@ scheduler_begin_frame :: proc(runtime: ^Scheduler_Runtime, frame: ^Core.Schedule
 			runtime.worker_count,
 		)
 	}
-	// EMPTY DAG.
-	if len(dag.task_ids) == 0 {sync.atomic_store(&runtime.frame_active, 0)
-		sync.atomic_add(&runtime.frame_gen, 1)
-		sync.mutex_lock(&runtime.frame_mutex)
-		sync.cond_broadcast(&runtime.frame_cond)
-		sync.mutex_unlock(&runtime.frame_mutex)
+
+	if len(dag.task_ids) == 0 {
+		frame_complete(runtime)
 		return
 	}
 
-	// Root nodes are initially placed on worker 0.
-	// Worker 0 is the engine/main thread and owns this deque.
-	// other workers will steal from it.
-	ready_count: i32 = 0
+	// Roots go on worker 0 (the engine/main thread); other workers steal them.
+	// Increment per root rather than storing a total so anything a hook
+	// submitted above stays accounted for.
 	for i in 0 ..< len(dag.task_ids) {
 		rt := &runtime.node_runtime[i]
-		if sync.atomic_load(&runtime.node_runtime[i].remaining) != 0 do continue
-
+		if sync.atomic_load(&rt.remaining) != 0 do continue
 		if sync.atomic_compare_exchange_strong(&rt.state, NODE_WAITING, NODE_READY) != NODE_WAITING do continue
 		if !deque_push(&runtime.deques[0], i) {panic("BF_DAG: failed to enqueue root node")}
-		ready_count += 1
+		sync.atomic_add(&runtime.ready_tasks, 1)
 	}
-	sync.atomic_store(&runtime.ready_tasks, ready_count)
+	// A lost decrement can leave the counter below the real deque population;
+	// recompute before enabling the frame.
+	scheduler_reconcile_ready(runtime)
 
 	when SCHED_TRACE_SUMMARY {
 		fmt.printf(
@@ -279,7 +254,6 @@ scheduler_begin_frame :: proc(runtime: ^Scheduler_Runtime, frame: ^Core.Schedule
 			sync.atomic_load(&runtime.remaining_tasks),
 		)
 	}
-
 	when SCHED_TRACE_VERBOSE {
 		for i in 0 ..< len(runtime.deques) {
 			fmt.printf(
@@ -290,7 +264,9 @@ scheduler_begin_frame :: proc(runtime: ^Scheduler_Runtime, frame: ^Core.Schedule
 			)
 		}
 	}
+
 	sync.atomic_store(&runtime.frame_active, 1)
+	scheduler_wake_workers(runtime, true)
 }
 
 scheduler_run_main_worker :: proc(runtime: ^Scheduler_Runtime) {
@@ -313,23 +289,9 @@ scheduler_run_main_worker :: proc(runtime: ^Scheduler_Runtime) {
 	}
 }
 
-scheduler_run_main_worker_slice :: proc(runtime: ^Scheduler_Runtime, max_steps: int = 1) -> int {
-	if max_steps <= 0 do return 0
-
-	ran: int = 0
-	for _ in 0 ..< max_steps {
-		if !worker_try_execute_one(&runtime.workers[0]) {break}
-		ran += 1
-	}
-	return ran
-}
-
-// scheduler_wait_frame blocks the calling thread until the current frame
-// is drained. Implementation uses a per-frame generation counter that
-// workers bump via node_complete; the main thread spins with backoff and
-// only falls back to a cond_wait if the generation hasn't advanced in
-// a while. Eliminates the per-frame mutex acquire that the old
-// cond-var-only path took.
+// Blocks until the current frame is drained. Workers bump frame_gen via
+// node_complete; the main thread polls it and only falls back to frame_cond
+// after a long spin, avoiding a per-frame mutex acquire.
 scheduler_wait_frame :: proc(runtime: ^Scheduler_Runtime) {
 	when SCHED_TRACE_SUMMARY {
 		fmt.printf(
@@ -341,8 +303,6 @@ scheduler_wait_frame :: proc(runtime: ^Scheduler_Runtime) {
 
 	gen_start := sync.atomic_load(&runtime.frame_gen)
 
-	// Fast path: spin briefly while the frame completes. Most frames
-	// drain within microseconds once all workers have woken up.
 	spins: int = 0
 	for runtime.running {
 		scheduler_drain_external_ready(runtime, 0)
@@ -355,9 +315,8 @@ scheduler_wait_frame :: proc(runtime: ^Scheduler_Runtime) {
 			break
 		}
 		// A node can be READY and counted but absent from every deque (lost
-		// enqueue under contention). The node state is authoritative, so the
-		// idle main thread claims and runs it here rather than waiting on a
-		// deque entry that no worker will ever pop.
+		// enqueue). Node state is authoritative, so claim and run it here
+		// rather than waiting on an entry no worker will pop.
 		if spins >= 64 && sync.atomic_load(&runtime.inflight_exec) == 0 {
 			if idx := scheduler_claim_ready(runtime); idx >= 0 {
 				run_claimed_node(idx, runtime, 0)
@@ -368,47 +327,30 @@ scheduler_wait_frame :: proc(runtime: ^Scheduler_Runtime) {
 		spins += 1
 		switch {
 		case spins < 64:
-			// tight spin
 			continue
 		case spins < 1024:
 			thread.yield()
-		case spins < 8192:
-			sync.atomic_thread_fence(.Acquire)
-			thread.yield()
 		case:
-			thread.yield()
+			// Sleep instead of yielding so the core is free for the workers and
+			// the driver; the timeout keeps a missed broadcast from stalling.
+			sync.mutex_lock(&runtime.frame_mutex)
+			if sync.atomic_load(&runtime.frame_gen) == gen_start {
+				_ = sync.cond_wait_with_timeout(
+					&runtime.frame_cond,
+					&runtime.frame_mutex,
+					1 * time.Millisecond,
+				)
+			}
+			sync.mutex_unlock(&runtime.frame_mutex)
 		}
 	}
 
 	sync.atomic_store(&runtime.frame_active, 0)
 
-	// Wait for any in-flight execute_node to fully unwind. On Windows
-	// and Linux this is a kernel-level wait — no spin loop.
+	// Let any in-flight run_claimed_node unwind before the caller reuses state.
 	for sync.atomic_load(&runtime.inflight_exec) > 0 && runtime.running {
 		thread.yield()
 	}
 
 	when SCHED_TRACE_SUMMARY {fmt.println("SCHED wait complete")}
-}
-
-scheduler_create :: proc(
-	runtime: ^Scheduler_Runtime,
-	cpu: CPU_Info,
-	worker_count: int = 0,
-	task_capacity: int = 4096,
-) -> Scheduler_Runtime {
-	effective_worker_count := worker_count
-
-	if effective_worker_count <= 0 {
-		if cpu.logical_cores > 1 {
-			effective_worker_count = cpu.logical_cores - 1
-		} else {
-			effective_worker_count = 1
-		}
-	}
-
-	scheduler := Scheduler_Runtime{}
-	scheduler_runtime_init(&scheduler, effective_worker_count)
-
-	return scheduler
 }

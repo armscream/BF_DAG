@@ -1,19 +1,14 @@
 // Engine/src/Modules/BF_DAG/worker.odin
 //
-// Worker_Context and the worker-thread main loop. The worker thread
-// pulls nodes from its own Work_Deque (LIFO via deque_pop), steals from
-// peers when its deque is empty, and blocks on frame_active == 0 when
-// there is no work to do.
-//
-// Ported from DagScheduler/Worker.odin (Ymir engine). The worker loop
-// is unchanged; the context.allocator rebind that protects system
-// callbacks from being tracked under the wrong allocator is preserved.
+// Worker_Context and the worker-thread main loop: pop from the owned deque
+// (LIFO), steal from peers, park on frame_active == 0 when there is no work.
 package BF_DAG
 
 import "core:fmt"
 import "core:mem"
 import "core:sync"
 import "core:thread"
+import "core:time"
 
 Worker_Context :: struct {
 	id:           int,
@@ -33,13 +28,9 @@ worker_thread_main :: proc(worker: ^Worker_Context) {
 		)
 	}
 
-	// Bind this thread's context.allocator to the engine's allocator
-	// so that any allocations performed inside system callbacks (e.g.
-	// append on a [dynamic] in render_packet_extract_*) are registered
-	// with the same allocator that will later free them. Without this,
-	// worker threads use the default heap allocator and the tracking
-	// allocator flags a Bad free when the matching delete() runs on the
-	// main thread.
+	// Bind the thread allocator so allocations made inside system callbacks are
+	// freed by the same allocator on the main thread; otherwise the tracking
+	// allocator reports a Bad free.
 	context.allocator = worker.allocator
 
 	worker_execute_loop(worker, false)
@@ -48,14 +39,27 @@ worker_thread_main :: proc(worker: ^Worker_Context) {
 worker_try_execute_one :: proc(worker: ^Worker_Context) -> bool {
 	scheduler_drain_external_ready(worker.runtime, worker.id)
 	idx, ok := deque_pop(worker.local_queue)
-	if !ok {idx = worker_steal_node(worker)}
+	if !ok do idx = worker_steal_node(worker)
 	if idx < 0 do return false
 	return execute_node(idx, worker.runtime, worker.id)
 }
 
+// WORKER_PARK_WAIT is a latency backstop: a push always signals the condition,
+// so the timeout only exists so a lost signal can never stall a frame.
+WORKER_PARK_WAIT :: 1 * time.Millisecond
+
+// worker_park takes an idle worker off the CPU until work is enqueued. Spinning
+// with thread.yield() burned a full core per idle worker and starved the main
+// thread and the Vulkan driver's submission thread.
+worker_park :: proc(worker: ^Worker_Context) {
+	runtime := worker.runtime
+	sync.mutex_lock(&runtime.wake_mutex)
+	_ = sync.cond_wait_with_timeout(&runtime.wake_cond, &runtime.wake_mutex, WORKER_PARK_WAIT)
+	sync.mutex_unlock(&runtime.wake_mutex)
+}
+
 worker_execute_loop :: proc(worker: ^Worker_Context, main_thread: bool) {
 	runtime := worker.runtime
-	budget_warned := false
 
 	for {
 		if !runtime.running do return
@@ -63,34 +67,35 @@ worker_execute_loop :: proc(worker: ^Worker_Context, main_thread: bool) {
 		if main_thread && sync.atomic_load(&runtime.remaining_tasks) == 0 do return
 
 		if !main_thread && sync.atomic_load(&runtime.frame_active) == 0 {
-			budget_warned = false
-			thread.yield()
+			worker_park(worker)
 			continue
 		}
 
-		frame_budget_update(runtime)
+		// The frame budget is a main-thread diagnostic; only worker 0 writes
+		// its non-atomic fields.
+		if main_thread {
+			now_ns := frame_budget_update(runtime)
 
-		if runtime.frame_budget.remaining_ms <= 0 {
 			when SCHED_TRACE_WARN {
-				if !budget_warned && main_thread {
-					ready_now := sync.atomic_load(&runtime.ready_tasks)
-					remaining_now := sync.atomic_load(&runtime.remaining_tasks)
-					if ready_now > 0 &&
-					   remaining_now > 0 &&
-					   runtime.frame_budget.remaining_ms < -1.0 {
-						fmt.printf(
-							"SCHED WARN worker[%d] frame budget exhausted: remaining=%.3f ready=%d remaining_tasks=%d\n",
-							worker.id,
-							runtime.frame_budget.remaining_ms,
-							ready_now,
-							remaining_now,
-						)
-					}
+				ready_now := sync.atomic_load(&runtime.ready_tasks)
+				remaining_now := sync.atomic_load(&runtime.remaining_tasks)
+				// A single ready node is the normal tail of a slow frame. Only
+				// report when the pool is saturated and the frame is well over
+				// budget, rate-limited so a GPU-bound frame cannot log every
+				// frame.
+				if ready_now > i32(runtime.worker_count) &&
+				   remaining_now > 0 &&
+				   runtime.frame_budget.remaining_ms < -1.0 &&
+				   frame_budget_warn_allowed(runtime, now_ns) {
+					fmt.printf(
+						"SCHED WARN worker[%d] frame budget exhausted with backlog: remaining=%.3f ready=%d remaining_tasks=%d\n",
+						worker.id,
+						runtime.frame_budget.remaining_ms,
+						ready_now,
+						remaining_now,
+					)
 				}
 			}
-			budget_warned = true
-		} else {
-			budget_warned = false
 		}
 
 		if worker_try_execute_one(worker) do continue
@@ -100,19 +105,14 @@ worker_execute_loop :: proc(worker: ^Worker_Context, main_thread: bool) {
 			ready_now := sync.atomic_load(&runtime.ready_tasks)
 
 			if remaining_now > 0 && ready_now == 0 {
-				// No currently ready work exists while work is still
-				// outstanding.
-				//
-				// Do not manufacture completion. Leave the frame alive
-				// and let scheduler_wait_frame / diagnostics handle it.
-				// Removed stall spin here.
+				// Work is still outstanding but nothing is ready. Do not
+				// manufacture completion; leave the frame to
+				// scheduler_wait_frame / diagnostics.
 				return
 			}
 			if ready_now > 0 {
-				// A node can be READY and counted while its deque entry
-				// was lost (concurrent enqueue/steal/reset). Claiming
-				// straight from the node state keeps the frame moving
-				// instead of spinning forever and blocking the main loop.
+				// A node can be READY and counted while its deque entry was
+				// lost (concurrent enqueue/steal/reset).
 				if idx := scheduler_claim_ready(runtime); idx >= 0 {
 					run_claimed_node(idx, runtime, worker.id)
 					continue
@@ -124,46 +124,16 @@ worker_execute_loop :: proc(worker: ^Worker_Context, main_thread: bool) {
 					return
 				}
 			}
+			thread.yield()
+			continue
 		}
-		thread.yield()
+
+		worker_park(worker)
 	}
 }
 
-// ================================================================
-// Local Deque Pop (LIFO)
-// ================================================================
-worker_pop_node :: proc(worker: ^Worker_Context) -> int {
-	runtime := worker.runtime
-
-	node, ok := deque_pop(worker.local_queue)
-
-	if !ok {
-		when SCHED_TRACE_VERBOSE {
-			fmt.printf(
-				"SCHED worker[%d] pop failed with ready=%d local(top=%d,bottom=%d)\n",
-				worker.id,
-				sync.atomic_load(&runtime.ready_tasks),
-				sync.atomic_load(&worker.local_queue.top),
-				sync.atomic_load(&worker.local_queue.bottom),
-			)
-		}
-		return -1
-	}
-
-	when SCHED_TRACE_VERBOSE {
-		fmt.printf(
-			"SCHED worker[%d] pop node=%d ready=%d remaining=%d\n",
-			worker.id,
-			node,
-			sync.atomic_load(&runtime.ready_tasks),
-			sync.atomic_load(&runtime.remaining_tasks),
-		)
-	}
-
-	return node
-}
-
-//* Work Stealing (pre-computed candidate lists)
+// Workers that find nothing locally steal from a rotating victim, so a hot
+// producer does not become every thief's first target.
 worker_steal_node :: proc(worker: ^Worker_Context) -> int {
 	count := worker.runtime.worker_count
 	if count <= 1 do return -1
@@ -179,17 +149,4 @@ worker_steal_node :: proc(worker: ^Worker_Context) -> int {
 	}
 	worker.steal_cursor = (start + 1) % count
 	return -1
-}
-
-worker_load_guard :: proc(worker: ^Worker_Context) -> bool {
-	runtime := worker.runtime
-
-	// if system is overloaded, slow stealing aggressiveness
-	threshold := i32(runtime.worker_count * 64)
-
-	if sync.atomic_load(&runtime.ready_tasks) > threshold {
-		return true
-	}
-
-	return false
 }
