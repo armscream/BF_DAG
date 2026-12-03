@@ -3,10 +3,14 @@ package BF_DAG
 
 import "../../Core"
 import "core:mem"
+import "core:slice"
 import "core:time"
 
 Frame_DAG :: struct {
 	task_ids:           []Task,
+	// Execution pointers, kept separate from Task so run_claimed_node touches
+	// one compact array. Barrier nodes hold nil here.
+	task_fns:           []Task_Proc,
 	dependencies_start: []i32,
 	dependencies_count: []i32,
 	dependencies_flat:  []i32,
@@ -17,6 +21,18 @@ Frame_DAG :: struct {
 	depth:              []i32,
 	cost_estimate:      []f32,
 	critical_cost:      []f32,
+	// priority[node] is 0 for the most critical node. wake_dependents pushes
+	// dependents in ascending priority so the owner's LIFO pop runs the most
+	// critical one first.
+	priority:           []u32,
+	priority_scratch:   []u32,
+	// Nodes with no compiled dependencies. Filled once at compile time so
+	// begin_frame does not rescan every node to discover roots.
+	roots:              [dynamic]i32,
+	name_index:         map[string]i32,
+	// Widest level of the compiled graph; caps the worker pool so a narrow
+	// DAG does not spawn threads that can never run concurrently.
+	max_width:          int,
 	generation:         u64,
 }
 
@@ -37,45 +53,121 @@ Frame_Budget :: struct {
 
 FRAME_BUDGET_WARN_INTERVAL_NS :: u64(1_000_000_000)
 
+MAX_SYSTEM_STAGES :: 16
+STAGE_BARRIER_NAME :: "[stage barrier]"
+COST_REFRESH_FRAMES :: 120
+
+stage_index :: proc(stage: Core.System_Stage) -> int {
+	value := int(stage)
+	if value < 0 || value >= MAX_SYSTEM_STAGES do return int(Core.System_Stage.Update)
+	return value
+}
+
 compile_frame_dag :: proc(registry: ^System_Registry, allocator: mem.Allocator) -> Frame_DAG {
 	n := len(registry.systems)
 	dag: Frame_DAG
-	dag_init(&dag, n, allocator)
-	for i in 0 ..< n {
-		sys := &registry.systems[i]
+
+	// Bucket systems by stage in CSR form: stage_members[stage_start[s]..].
+	stage_counts: [MAX_SYSTEM_STAGES + 1]int
+	for sys in registry.systems {
+		si := stage_index(sys.info.stage)
+		stage_counts[si + 1] += 1
+	}
+	stage_start: [MAX_SYSTEM_STAGES + 1]int
+	for i in 0 ..< MAX_SYSTEM_STAGES {
+		stage_start[i + 1] = stage_start[i] + stage_counts[i + 1]
+	}
+	stage_members := make([]int, n, allocator)
+	defer delete(stage_members, allocator)
+
+	cursor := stage_start
+	for sys, i in registry.systems {
+		si := stage_index(sys.info.stage)
+		stage_members[cursor[si]] = i
+		cursor[si] += 1
+	}
+
+	non_empty: [MAX_SYSTEM_STAGES]int
+	non_empty_count := 0
+	for si in 0 ..< MAX_SYSTEM_STAGES {
+		if stage_start[si + 1] > stage_start[si] {
+			non_empty[non_empty_count] = si
+			non_empty_count += 1
+		}
+	}
+
+	// One virtual barrier node per non-empty stage except the last. Systems in
+	// stage S+1 depend on barrier(S); barrier(S) depends on every system in S.
+	// This keeps the stage ordering with O(N) edges instead of the O(N^2)
+	// all-pairs fan-out the old barrier produced.
+	barrier_index: [MAX_SYSTEM_STAGES]int
+	for i in 0 ..< MAX_SYSTEM_STAGES do barrier_index[i] = -1
+	barrier_count := 0
+	for k in 0 ..< max(non_empty_count - 1, 0) {
+		barrier_index[non_empty[k]] = n + barrier_count
+		barrier_count += 1
+	}
+	total := n + barrier_count
+
+	dag_init(&dag, total, allocator)
+
+	for sys, i in registry.systems {
 		dag.task_ids[i] = Task {
 			id         = sys.id,
 			name       = sys.name,
-			fn         = sys.callback,
 			read_mask  = sys.info.read_mask,
 			write_mask = sys.info.write_mask,
 		}
-		// Neutral base cost until runtime profiling exists.
+		dag.task_fns[i] = sys.callback
+		// Neutral base cost until runtime profiling warms up.
 		dag.cost_estimate[i] = 1.0
+	}
+	for k in 0 ..< barrier_count {
+		dag.task_ids[n + k] = Task{name = STAGE_BARRIER_NAME}
+		dag.task_fns[n + k] = nil
+		dag.cost_estimate[n + k] = 0
 	}
 
 	edges: [dynamic]DAG_Edge
-	// Stage barrier: every earlier-stage system precedes every later-stage one.
-	for after in 0 ..< n {
-		after_stage := cast(int)registry.systems[after].info.stage
-		for before in 0 ..< n {
-			if before == after do continue
-			if cast(int)registry.systems[before].info.stage < after_stage {
-				append(&edges, DAG_Edge{before = i32(before), after = i32(after)})
+	edges = make([dynamic]DAG_Edge, 0, total * 2 + 8, allocator)
+
+	for k in 0 ..< non_empty_count {
+		si := non_empty[k]
+		start := stage_start[si]
+		end := stage_start[si + 1]
+
+		if k > 0 {
+			prev_barrier := barrier_index[non_empty[k - 1]]
+			for m in start ..< end {
+				append(&edges, DAG_Edge{before = i32(prev_barrier), after = i32(stage_members[m])})
+			}
+		}
+
+		barrier := barrier_index[si]
+		if barrier >= 0 {
+			for m in start ..< end {
+				append(&edges, DAG_Edge{before = i32(stage_members[m]), after = i32(barrier)})
 			}
 		}
 	}
-	// Same-stage resource conflict, ordered by registry index.
-	// TODO: replace with a proper read/write hazard graph to allow more
-	// same-stage parallelism.
-	for after in 0 ..< n {
-		for before in 0 ..< after {
-			if registry.systems[before].info.stage != registry.systems[after].info.stage do continue
-			if task_conflict(&dag.task_ids[before], &dag.task_ids[after]) {
-				append(&edges, DAG_Edge{before = i32(before), after = i32(after)})
+
+	// Same-stage read/write hazards are already a hazard graph; keep them
+	// ordered by registry index so execution stays deterministic.
+	for k in 0 ..< non_empty_count {
+		si := non_empty[k]
+		start := stage_start[si]
+		end := stage_start[si + 1]
+		for a in start ..< end {
+			for b in a + 1 ..< end {
+				before := stage_members[a]
+				after := stage_members[b]
+				if task_conflict(&dag.task_ids[before], &dag.task_ids[after]) {
+					append(&edges, DAG_Edge{before = i32(before), after = i32(after)})
+				}
 			}
 		}
 	}
+
 	for dep in registry.dependencies {
 		before := dag_find_system_index_by_id(registry, dep.before)
 		after := dag_find_system_index_by_id(registry, dep.after)
@@ -83,28 +175,50 @@ compile_frame_dag :: proc(registry: ^System_Registry, allocator: mem.Allocator) 
 		append(&edges, DAG_Edge{before = i32(before), after = i32(after)})
 	}
 
-	// Stage rules and explicit dependencies can describe the same edge; a
-	// duplicate would increment the dependency counter twice and deadlock.
-	deduplicated: [dynamic]DAG_Edge
-	for edge in edges {
-		duplicate := false
-		for existing in deduplicated {
-			if existing == edge {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate do append(&deduplicated, edge)
+	// Sort-and-sweep dedup. The previous nested scan was O(E^2) and, with the
+	// old all-pairs stage barrier, could reach O(N^4).
+	packed := make([]u64, len(edges), allocator)
+	defer delete(packed, allocator)
+	for edge, i in edges {
+		packed[i] = u64(u32(edge.before)) << 32 | u64(u32(edge.after))
+	}
+	slice.sort(packed)
+
+	unique: [dynamic]DAG_Edge
+	unique = make([dynamic]DAG_Edge, 0, len(edges), allocator)
+	last: u64
+	for value, i in packed {
+		if i > 0 && value == last do continue
+		last = value
+		append(&unique, DAG_Edge {
+			before = i32(u32(value >> 32)),
+			after  = i32(u32(value & 0xFFFF_FFFF)),
+		})
 	}
 	delete(edges)
-	edges = deduplicated
+	edges = unique
 
 	dag_build_dependency_graph(&dag, edges[:], allocator)
 	if !dag_topological_sort(&dag, allocator) {
 		panic("[BF_DAG] cycle detected in compile system graph")
 	}
+
+	// Cache the root set: begin_frame only needs to seed these, not scan every
+	// node. External waiters are layered on after the reset, so begin_frame still
+	// checks `remaining` before pushing a root.
+	clear(&dag.roots)
+	for i in 0 ..< total {
+		if dag.dependencies_count[i] == 0 do append(&dag.roots, i32(i))
+	}
+
 	dag_compute_depths(&dag)
 	dag_compute_critical_cost(&dag)
+	dag_compute_priority(&dag)
+
+	for task, i in dag.task_ids {
+		if dag.task_fns[i] == nil do continue
+		dag.name_index[task.name] = i32(i)
+	}
 
 	delete(edges)
 	return dag
@@ -209,7 +323,8 @@ dag_topological_sort :: proc(dag: ^Frame_DAG, allocator: mem.Allocator) -> bool 
 	return true
 }
 
-// depth(root) = 0, depth(node) = max(depth(parent) + 1).
+// depth(root) = 0, depth(node) = max(depth(parent) + 1). Also records the
+// widest level so the worker pool can be capped to the graph's parallelism.
 dag_compute_depths :: proc(dag: ^Frame_DAG) {
 	n := len(dag.task_ids)
 	for i in 0 ..< n do dag.depth[i] = 0
@@ -225,6 +340,20 @@ dag_compute_depths :: proc(dag: ^Frame_DAG) {
 			}
 		}
 	}
+
+	max_depth: i32 = 0
+	for depth in dag.depth {
+		if depth > max_depth do max_depth = depth
+	}
+	max_width := 0
+	for d in 0 ..= int(max_depth) {
+		width := 0
+		for depth in dag.depth {
+			if int(depth) == d do width += 1
+		}
+		if width > max_width do max_width = width
+	}
+	dag.max_width = max_width
 }
 
 // critical_cost[node] = cost(node) + max(critical_cost[dependent]), computed
@@ -245,11 +374,41 @@ dag_compute_critical_cost :: proc(dag: ^Frame_DAG) {
 	}
 }
 
+// dag_compute_priority ranks nodes by critical cost: 0 is the longest path.
+// Insertion sort keeps this allocation-free; graphs here are tens to hundreds
+// of nodes, and it only runs when the cost model is refreshed.
+dag_compute_priority :: proc(dag: ^Frame_DAG) {
+	n := len(dag.task_ids)
+	if n == 0 do return
+
+	order := dag.priority_scratch
+	for i in 0 ..< n do order[i] = u32(i)
+
+	for i in 1 ..< n {
+		value := order[i]
+		cost := dag.critical_cost[int(value)]
+		j := i - 1
+		for j >= 0 && dag.critical_cost[int(order[j])] < cost {
+			order[j + 1] = order[j]
+			j -= 1
+		}
+		order[j + 1] = value
+	}
+
+	for rank in 0 ..< n {
+		dag.priority[int(order[rank])] = u32(rank)
+	}
+}
+
 dag_init :: proc(dag: ^Frame_DAG, n: int, allocator: mem.Allocator) {
 	dag.task_ids = make([]Task, n, allocator)
+	dag.task_fns = make([]Task_Proc, n, allocator)
 	dag.depth = make([]i32, n, allocator)
 	dag.cost_estimate = make([]f32, n, allocator)
 	dag.critical_cost = make([]f32, n, allocator)
+	dag.priority = make([]u32, n, allocator)
+	dag.priority_scratch = make([]u32, n, allocator)
+	dag.roots = make([dynamic]i32, 0, n, allocator)
 	dag.topo_order = make([]i32, 0, allocator)
 	dag.dependencies_start = make([]i32, n, allocator)
 	dag.dependencies_count = make([]i32, n, allocator)
@@ -257,10 +416,12 @@ dag_init :: proc(dag: ^Frame_DAG, n: int, allocator: mem.Allocator) {
 	dag.dependents_start = make([]i32, n, allocator)
 	dag.dependents_count = make([]i32, n, allocator)
 	dag.dependents_flat = make([]i32, 0, allocator)
+	dag.name_index = make(map[string]i32, n, allocator)
 }
 
 dag_clear :: proc(dag: ^Frame_DAG, allocator: mem.Allocator) {
 	delete(dag.task_ids, allocator)
+	delete(dag.task_fns, allocator)
 	delete(dag.dependencies_start, allocator)
 	delete(dag.dependencies_count, allocator)
 	delete(dag.dependencies_flat, allocator)
@@ -271,6 +432,10 @@ dag_clear :: proc(dag: ^Frame_DAG, allocator: mem.Allocator) {
 	delete(dag.depth, allocator)
 	delete(dag.cost_estimate, allocator)
 	delete(dag.critical_cost, allocator)
+	delete(dag.priority, allocator)
+	delete(dag.priority_scratch, allocator)
+	delete(dag.roots)
+	if dag.name_index != nil do delete(dag.name_index)
 	dag^ = Frame_DAG{}
 }
 

@@ -6,14 +6,13 @@
 package BF_DAG
 
 import "core:log"
-import "core:sys/info"
 import "../../Core"
 
 // === MODULE_IDENTITY (parsed by rbs) ===
 IDENTITY :: Core.Lib_Descriptor {
 	api_version      = Core.LIB_API_VERSION,
 	name             = "BF_DAG",
-	version          = Core.Version{0, 0, 1},
+	version          = Core.Version{0, 0, 2},
 	author           = "armscream",
 	description      = "Directed Acyclic Graph task and systems scheduler — lock-free parallel work-stealing runtime.",
 	component_kind   = .Module,
@@ -49,7 +48,19 @@ module_load :: proc(ctx: ^Core.Lib_Context) -> bool {
 }
 
 module_register :: proc(ctx: ^Core.Lib_Context) -> bool {
-	cpu := detect_cpu_info()
+	cpu := detect_cpu_info(context.allocator)
+	log.infof(
+		"[DAG] CPU: %s | %d physical / %d logical | %d NUMA | isa=%v | avx2=%v avx512=%v neon=%v hybrid=%v",
+		cpu.name,
+		cpu.physical_cores,
+		cpu.logical_cores,
+		cpu.numa_nodes,
+		cpu.isa,
+		cpu.has_avx2,
+		cpu.has_avx512,
+		cpu.has_neon,
+		cpu.has_hybrid,
+	)
 
 	service := new_scheduler_service(cpu)
 	if service == nil {
@@ -97,20 +108,6 @@ module_deactivate :: proc(ctx: ^Core.Lib_Context) {
 module_unload :: proc(ctx: ^Core.Lib_Context) {
 	_ = ctx
 	log.info("[DAG] unloaded")
-}
-
-// detect_cpu_info sizes the worker pool from the host's logical core count.
-detect_cpu_info :: proc() -> CPU_Info {
-	physical, logical, ok := info.cpu_core_count()
-	if !ok || logical <= 0 {
-		logical = 4
-		physical = 4
-	}
-	if physical <= 0 do physical = logical
-	return CPU_Info {
-		logical_cores  = logical,
-		physical_cores = physical,
-	}
 }
 
 service_worker_count :: proc(service: ^Core.Scheduler_Service) -> int {

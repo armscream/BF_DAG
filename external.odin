@@ -133,29 +133,69 @@ scheduler_external_cancel :: proc(runtime: ^Scheduler_Runtime, handle: External_
 
 external_enqueue_ready :: proc(runtime: ^Scheduler_Runtime, node_index: int) {
 	sync.mutex_lock(&runtime.external_ready_mutex)
-	defer sync.mutex_unlock(&runtime.external_ready_mutex)
+	// A signal can race the frame boundary. If the frame is no longer active
+	// the waiter belongs to the previous frame and begin_frame is about to
+	// reset the queue; drop it instead of leaving a stale entry.
+	if sync.atomic_load(&runtime.frame_active) == 0 {
+		sync.mutex_unlock(&runtime.external_ready_mutex)
+		return
+	}
+
+	sync.atomic_add(&runtime.external_pending, 1)
 	ok, err := queue.push_back(&runtime.external_ready, node_index)
+	sync.mutex_unlock(&runtime.external_ready_mutex)
 	if !ok || err != nil {
+		sync.atomic_sub(&runtime.external_pending, 1)
 		panic("BF_DAG: failed to enqueue external ready node")
 	}
-	sync.mutex_lock(&runtime.frame_mutex)
-	sync.cond_broadcast(&runtime.frame_cond)
-	sync.mutex_unlock(&runtime.frame_mutex)
+
+	scheduler_wake_workers(runtime, false)
 }
 
+// scheduler_drain_external_ready batch-drains the queue: one lock per worker
+// attempt instead of one lock per node. The atomic pending flag keeps the
+// common (empty) case lock-free.
 scheduler_drain_external_ready :: proc(runtime: ^Scheduler_Runtime, worker_id: int) {
-	for {
-		sync.mutex_lock(&runtime.external_ready_mutex)
+	if sync.atomic_load(&runtime.external_pending) <= 0 do return
+
+	batch: [64]int
+	count := 0
+	sync.mutex_lock(&runtime.external_ready_mutex)
+	for count < len(batch) {
 		node_index, ok := queue.pop_front_safe(&runtime.external_ready)
-		sync.mutex_unlock(&runtime.external_ready_mutex)
 		if !ok do break
+		batch[count] = node_index
+		count += 1
+	}
+	sync.mutex_unlock(&runtime.external_ready_mutex)
+
+	if count == 0 do return
+
+	for i in 0 ..< count {
+		sync.atomic_sub(&runtime.external_pending, 1)
+		node_index := batch[i]
 		if node_index < 0 || node_index >= len(runtime.node_runtime) do continue
 		if sync.atomic_load(&runtime.node_runtime[node_index].state) != NODE_READY do continue
-		sync.atomic_add(&runtime.ready_tasks, 1)
 		if !deque_push(&runtime.deques[worker_id], node_index) {
 			panic("BF_DAG: failed to inject external-ready node")
 		}
 	}
+	// Products drained on the main thread during wait_frame need a worker to
+	// steal them from deque 0.
+	scheduler_wake_workers(runtime, count > 1)
+}
+
+// scheduler_external_clear_ready drops stale entries at a frame boundary. The
+// caller must be the only thread touching the queues (wait_frame's idle
+// barrier guarantees that).
+scheduler_external_clear_ready :: proc(runtime: ^Scheduler_Runtime) {
+	sync.mutex_lock(&runtime.external_ready_mutex)
+	for {
+		_, ok := queue.pop_front_safe(&runtime.external_ready)
+		if !ok do break
+	}
+	sync.mutex_unlock(&runtime.external_ready_mutex)
+	sync.atomic_store(&runtime.external_pending, 0)
 }
 
 scheduler_arm_external_waiters :: proc(runtime: ^Scheduler_Runtime) {

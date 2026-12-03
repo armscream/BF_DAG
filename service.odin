@@ -118,17 +118,12 @@ service_external_wait_for_system_name :: proc(
 	if dag == nil do return false
 
 	// compiled_dag.task_ids mirrors the registry.systems ordering used at
-	// compile time, so the task index is the DAG node index.
+	// compile time, so the task index is the DAG node index. The compile step
+	// also builds a name -> index map for O(1) lookups.
 	target := string(system_name)
-	node_index := -1
-	for task, i in dag.task_ids {
-		if task.name == target {
-			node_index = i
-			break
-		}
-	}
-	if node_index < 0 do return false
-	return scheduler_external_wait(runtime, handle, node_index)
+	node_index, found := dag.name_index[target]
+	if !found do return false
+	return scheduler_external_wait(runtime, handle, int(node_index))
 }
 
 service_register_pre_frame_hook :: proc(
@@ -140,18 +135,47 @@ service_register_pre_frame_hook :: proc(
 	return scheduler_register_pre_frame_hook(cast(^Scheduler_Runtime)service.instance, hook, user_data)
 }
 
+service_parallel_for :: proc(
+	service: ^Core.Scheduler_Service,
+	begin: int,
+	end: int,
+	grain: int,
+	fn: Core.Scheduler_Parallel_For_Proc,
+	user: rawptr,
+	worker_id: int,
+) {
+	if service == nil || service.instance == nil do return
+	scheduler_parallel_for(
+		cast(^Scheduler_Runtime)service.instance,
+		begin,
+		end,
+		grain,
+		fn,
+		user,
+		worker_id,
+	)
+}
+
 // new_scheduler_service allocates the vtable + runtime. The caller registers
 // the vtable with Core under SCHEDULER_SERVICE_NAME.
-new_scheduler_service :: proc(cpu: CPU_Info, worker_count: int = 0) -> ^Core.Scheduler_Service {
+new_scheduler_service :: proc(cpu_override: CPU_Info = {}, worker_count: int = 0) -> ^Core.Scheduler_Service {
+	cpu := cpu_override
+	if len(cpu.nodes) == 0 do cpu = detect_cpu_info(context.allocator)
+
 	block := new(Service_Block, context.allocator)
 	block.runtime = new(Scheduler_Runtime, context.allocator)
 
 	effective_worker_count := worker_count
 	if effective_worker_count <= 0 {
-		effective_worker_count = max(cpu.logical_cores - 1, 1)
+		// Reserve one physical core for the engine/main thread and the GPU
+		// driver. Logical cores (SMT siblings) add little for independent task
+		// bodies and fight over shared caches.
+		cores := cpu.physical_cores
+		if cores <= 0 do cores = cpu.logical_cores
+		effective_worker_count = max(cores - 1, 1)
 	}
 
-	scheduler_runtime_init(block.runtime, effective_worker_count, context.allocator)
+	scheduler_runtime_init(block.runtime, effective_worker_count, cpu, context.allocator)
 
 	block.vtable = Core.Scheduler_Service {
 		instance                      = rawptr(block.runtime),
@@ -168,6 +192,7 @@ new_scheduler_service :: proc(cpu: CPU_Info, worker_count: int = 0) -> ^Core.Sch
 		external_reset                = service_external_reset,
 		external_wait_for_system_name = service_external_wait_for_system_name,
 		register_pre_frame_hook       = service_register_pre_frame_hook,
+		parallel_for                  = service_parallel_for,
 	}
 
 	return &block.vtable
